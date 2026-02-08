@@ -781,6 +781,9 @@ curl -k -u admin:MySecure@Pass123 https://localhost:9200/_cat/indices?v
 # View some sample log data
 curl -k -u admin:MySecure@Pass123 https://localhost:9200/k8s-logs-*/_search?pretty | head -50
 
+
+root@ip-172-31-16-250:/home/ubuntu# curl -k -u admin:MySecure@Pass123 \
+https://172.31.16.250:30920/_cat/indices?v
 ```
 ### STEP 3: Create Index Pattern in OpenSearch Dashboards 
 
