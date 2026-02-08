@@ -802,7 +802,7 @@ If you see indices and documents, great! If not, we need to install Fluent Bit f
 
 ### STEP 2: Create Index Pattern
 
-1. Go to **Stack Management** → **Index Patterns**
+1. Go to **Dashboard Management** → **Index Patterns**
 2. Click **Create index pattern**
 3. Enter: `k8s-logs-*`
 4. Click **Next step**
@@ -810,6 +810,9 @@ If you see indices and documents, great! If not, we need to install Fluent Bit f
 6. Click **Create index pattern**
 
 ---
+
+
+<img width="1911" height="649" alt="image" src="https://github.com/user-attachments/assets/11d1c564-b442-47e8-a8b5-1fb96556f259" />
 
 ### STEP 3: Create Filter Panel (Controls)
 
