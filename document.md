@@ -618,3 +618,406 @@ kubectl get nodes -o wide
 # Username: admin
 # Password: MySecure@Pass123 (whatever you set in Step 4)
 ```
+
+
+
+--- 
+
+### Architecture
+
+```
+Kubernetes Pods → Fluent Bit (DaemonSet) → OpenSearch → OpenSearch Dashboards
+     ↓                    ↓                      ↓              ↓
+  App Logs          Collects Logs          Stores Logs    Visualize Logs
+```
+
+STEP 1: Install Fluent Bit for Log Collection
+Fluent Bit will run on every node and collect all pod logs. 
+
+
+```bash
+# Add Fluent Bit Helm repo
+helm repo add fluent https://fluent.github.io/helm-charts
+helm repo update
+
+# Create values file for Fluent Bit
+cat > fluent-bit-values.yaml <<'EOF'
+# Fluent Bit configuration to send logs to OpenSearch
+
+config:
+  service: |
+    [SERVICE]
+        Daemon Off
+        Flush 1
+        Log_Level info
+        Parsers_File parsers.conf
+        Parsers_File custom_parsers.conf
+        HTTP_Server On
+        HTTP_Listen 0.0.0.0
+        HTTP_Port 2020
+        Health_Check On
+
+  inputs: |
+    [INPUT]
+        Name tail
+        Path /var/log/containers/*.log
+        multiline.parser docker, cri
+        Tag kube.*
+        Mem_Buf_Limit 5MB
+        Skip_Long_Lines On
+
+    [INPUT]
+        Name systemd
+        Tag host.*
+        Systemd_Filter _SYSTEMD_UNIT=kubelet.service
+        Read_From_Tail On
+
+  filters: |
+    [FILTER]
+        Name kubernetes
+        Match kube.*
+        Kube_URL https://kubernetes.default.svc:443
+        Kube_CA_File /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+        Kube_Token_File /var/run/secrets/kubernetes.io/serviceaccount/token
+        Kube_Tag_Prefix kube.var.log.containers.
+        Merge_Log On
+        Keep_Log Off
+        K8S-Logging.Parser On
+        K8S-Logging.Exclude On
+
+    [FILTER]
+        Name modify
+        Match kube.*
+        Add cluster_name my-k8s-cluster
+        Add environment production
+
+  outputs: |
+    [OUTPUT]
+        Name opensearch
+        Match kube.*
+        Host opensearch-cluster-master.opensearch.svc.cluster.local
+        Port 9200
+        Index k8s-logs
+        Type _doc
+        HTTP_User admin
+        HTTP_Passwd MySecure@Pass123
+        tls On
+        tls.verify Off
+        Suppress_Type_Name On
+        Retry_Limit 5
+        Logstash_Format On
+        Logstash_Prefix k8s-logs
+        Logstash_DateFormat %Y.%m.%d
+        Time_Key @timestamp
+
+    [OUTPUT]
+        Name opensearch
+        Match host.*
+        Host opensearch-cluster-master.opensearch.svc.cluster.local
+        Port 9200
+        Index k8s-system-logs
+        Type _doc
+        HTTP_User admin
+        HTTP_Passwd MySecure@Pass123
+        tls On
+        tls.verify Off
+        Suppress_Type_Name On
+        Logstash_Format On
+        Logstash_Prefix k8s-system-logs
+        Logstash_DateFormat %Y.%m.%d
+
+# Resource limits for Fluent Bit
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 200m
+    memory: 256Mi
+
+# Run on all nodes
+tolerations:
+  - key: node-role.kubernetes.io/control-plane
+    operator: Exists
+    effect: NoSchedule
+  - key: node-role.kubernetes.io/master
+    operator: Exists
+    effect: NoSchedule
+
+# Service account permissions
+serviceAccount:
+  create: true
+EOF
+
+# Install Fluent Bit
+helm install fluent-bit fluent/fluent-bit \
+  -f fluent-bit-values.yaml \
+  -n opensearch
+
+# Wait for Fluent Bit pods to start (one per node)
+kubectl get pods -n opensearch -l app.kubernetes.io/name=fluent-bit -w
+
+```
+
+### STEP 2: Verify Logs are Being Sent 
+
+```bash
+# Check Fluent Bit logs
+kubectl logs -l app.kubernetes.io/name=fluent-bit -n opensearch --tail=50
+
+# Should see messages like:
+# [2024/02/07 15:30:00] [info] [output:opensearch:opensearch.0] connected to opensearch-cluster-master...
+
+# Port forward to OpenSearch
+kubectl port-forward -n opensearch svc/opensearch-cluster-master 9200:9200 &
+
+# Check if indices are being created
+curl -k -u admin:MySecure@Pass123 https://localhost:9200/_cat/indices?v
+
+# You should see indices like:
+# k8s-logs-2024.02.07
+# k8s-system-logs-2024.02.07
+
+# View some sample log data
+curl -k -u admin:MySecure@Pass123 https://localhost:9200/k8s-logs-*/_search?pretty | head -50
+
+```
+### STEP 3: Create Index Pattern in OpenSearch Dashboards 
+
+
+```
+# Check indices
+curl -k -u admin:MySecure@Pass123 https://localhost:9200/_cat/indices?v | grep k8s-logs
+
+# Check document count
+curl -k -u admin:MySecure@Pass123 https://localhost:9200/k8s-logs-*/_count?pretty
+```
+
+If you see indices and documents, great! If not, we need to install Fluent Bit first.
+
+---
+
+### STEP 2: Create Index Pattern
+
+1. Go to **Stack Management** → **Index Patterns**
+2. Click **Create index pattern**
+3. Enter: `k8s-logs-*`
+4. Click **Next step**
+5. Select **@timestamp** as time field
+6. Click **Create index pattern**
+
+---
+
+### STEP 3: Create Filter Panel (Controls)
+
+#### A. Create the Filters Visualization
+
+1. **Go to Visualize**
+   - Click hamburger menu (☰) → **Visualize**
+   - Click **Create visualization**
+
+2. **Select "Controls"**
+   - Choose **Controls** visualization type
+
+3. **Add Filter Controls**
+   
+   **Control 1 - Namespace Filter:**
+   - Click **Add control**
+   - Control type: **Options list**
+   - Data source: `k8s-logs-*`
+   - Field: `kubernetes.namespace_name.keyword`
+   - Label: `Namespace`
+   - Click **Update**
+
+   **Control 2 - Pod Name Filter:**
+   - Click **Add control**
+   - Control type: **Options list**
+   - Data source: `k8s-logs-*`
+   - Field: `kubernetes.pod_name.keyword`
+   - Label: `Pod Name`
+   - Click **Update**
+
+   **Control 3 - Container Filter:**
+   - Click **Add control**
+   - Control type: **Options list**
+   - Data source: `k8s-logs-*`
+   - Field: `kubernetes.container_name.keyword`
+   - Label: `Container Name`
+   - Click **Update**
+
+   **Control 4 - Log Level Filter:**
+   - Click **Add control**
+   - Control type: **Options list**
+   - Data source: `k8s-logs-*`
+   - Field: `stream.keyword` (stdout/stderr)
+   - Label: `Stream`
+   - Click **Update**
+
+4. **Configure Options**
+   - Check **Update OpenSearch Dashboards filters on each change**
+   - Check **Use time filter**
+
+5. **Save**
+   - Click **Save**
+   - Title: `K8s Log Filters`
+   - Click **Save**
+
+---
+
+### STEP 4: Create Metric Counts
+
+#### Metric 1: Total Logs Count
+
+1. **Create visualization** → **Metric**
+2. Index pattern: `k8s-logs-*`
+3. **Metrics:**
+   - Aggregation: **Count**
+   - Custom label: `Total Logs`
+4. Click **Update** (▶)
+5. **Save** as: `Total Logs Count`
+
+#### Metric 2: Error Logs Count
+
+1. **Create visualization** → **Metric**
+2. Index pattern: `k8s-logs-*`
+3. **Add filter at top:**
+```
+   log: *ERROR* OR log: *error* OR log: *FAILED* OR log: *failed*
+```
+4. **Metrics:**
+   - Aggregation: **Count**
+   - Custom label: `Error Logs`
+5. **Options** tab:
+   - Set metric color to **RED**
+6. Click **Update**
+7. **Save** as: `Error Logs Count`
+
+#### Metric 3: Success/Normal Logs Count
+
+1. **Create visualization** → **Metric**
+2. Index pattern: `k8s-logs-*`
+3. **Add filter:**
+```
+   NOT (log: *ERROR* OR log: *error* OR log: *FAILED* OR log: *failed* OR log: *WARN*)
+```
+4. **Metrics:**
+   - Aggregation: **Count**
+   - Custom label: `Success Logs`
+5. **Options** tab:
+   - Set metric color to **GREEN**
+6. Click **Update**
+7. **Save** as: `Success Logs Count`
+
+---
+
+### STEP 5: Create Log Search Table
+
+1. **Go to Discover**
+   - Select index pattern: `k8s-logs-*`
+
+2. **Add Columns**
+   - Click **+** next to these fields:
+     - `@timestamp`
+     - `kubernetes.namespace_name`
+     - `kubernetes.pod_name`
+     - `kubernetes.container_name`
+     - `stream`
+     - `log`
+
+3. **Save Search**
+   - Click **Save** at top
+   - Title: `K8s Logs Search`
+   - Click **Save**
+
+---
+
+### STEP 6: Build the Dashboard
+
+1. **Create New Dashboard**
+   - Go to **Dashboard**
+   - Click **Create dashboard**
+
+2. **Add Visualizations**
+   - Click **Add** → **Add from library**
+   - Select:
+     - ✅ K8s Log Filters
+     - ✅ Total Logs Count
+     - ✅ Error Logs Count
+     - ✅ Success Logs Count
+     - ✅ K8s Logs Search
+
+3. **Arrange Layout** (like your screenshot):
+
+   **Top Section:**
+   - **Left side:** Drag "K8s Log Filters" here (make it narrow, vertical)
+   - **Right side:** Arrange the three metrics horizontally:
+     - Success Logs Count
+     - Error Logs Count  
+     - Total Logs Count
+
+   **Bottom Section:**
+   - Drag "K8s Logs Search" to span full width
+
+4. **Resize Panels**
+   - Click and drag corners to resize
+   - Match the layout in your screenshot
+
+5. **Save Dashboard**
+   - Click **Save**
+   - Title: `Kubernetes Logs Dashboard`
+   - Description: `Real-time K8s logs with filters and metrics`
+   - Click **Save**
+
+6. **Set Auto-Refresh**
+   - Top right → Click time picker
+   - Set refresh to **10 seconds** or **1 minute**
+
+---
+
+### STEP 7: Customize Metrics Appearance
+
+To make metrics look like your screenshot (large numbers):
+
+1. **Edit Each Metric Visualization**
+   - Click the gear icon on each metric panel
+   - Select **Edit visualization**
+
+2. **Options Tab**
+   - **Show Labels:** ON
+   - **Font size:** Large (or customize)
+   - **Color mode:** Background or Labels
+
+3. **Panel Settings**
+   - Click panel title → **Edit panel title**
+   - Hide title if you want clean look
+
+---
+
+## 🎨 Enhanced Version with More Metrics
+
+### Additional Useful Visualizations
+
+#### Logs Over Time (Line Chart)
+```
+Visualization: Line
+X-axis: Date Histogram (@timestamp)
+Y-axis: Count
+Split series: kubernetes.namespace_name.keyword
+```
+
+#### Top Pods Generating Logs (Bar Chart)
+```
+Visualization: Horizontal Bar
+Y-axis: Count
+X-axis: Terms (kubernetes.pod_name.keyword, Size: 10)
+```
+
+#### Logs by Namespace (Pie Chart)
+```
+Visualization: Pie
+Slice by: kubernetes.namespace_name.keyword
+```
+
+---
+```
+
